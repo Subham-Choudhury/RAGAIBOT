@@ -1,67 +1,97 @@
 import os
 
-from langchain_huggingface import HuggingFaceEndpoint
-from langchain_core.prompts import PromptTemplate
-from langchain.chains import RetrievalQA
+from dotenv import find_dotenv, load_dotenv
+from langchain.chains.combine_documents import create_stuff_documents_chain
+from langchain_community.vectorstores import FAISS
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.utils.secret_handling import SecretStr
+from langchain_groq import ChatGroq
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_community.vectorstores import FAISS 
 
+load_dotenv(find_dotenv())
 
-
-#setup llm(mistral with huggingface endpoint)
-HF_TOKEN = os.environ.get("HF_TOKEN") 
-huggingface_repo_id = "mistralai/Mistral-7B-Instruct-v0.3"
-
-
-def load_llm(huggingface_repo_id):
-    llm = HuggingFaceEndpoint(
-        repo_id=huggingface_repo_id,
-        temperature=0.7,
-        model_kwargs=
-        {
-            "tokern": HF_TOKEN,
-            "max_new_tokens": 512,
-        }
-    )
-    return llm
-
-
-#connect llm with vector store and create chain
-
-custom_prompt_template = """Use the following pieces of context to answer the question at the end. 
-If you don't know the answer, say you don't know, don't try to make up an answer. 
-Context: {context}
-Question: {question}
-
-start answer with "Answer: " and then provide the answer."""
-
-def set_custom_prompt_template(custom_prompt_template):
-    prompt = PromptTemplate(
-        input_variables=["context", "question"],
-        template=custom_prompt_template
-    )
-    return prompt
-
-
-#load database
 DB_FAISS_PATH = "vectorstore/db_faiss"
-embedding_model = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
-db = FAISS.load_local(DB_FAISS_PATH, embedding_model, allow_dangerous_deserialization=True)
+GROQ_MODEL_NAME = "llama-3.1-8b-instant"
+NO_CONTEXT_RESPONSE = "I don't know based on the available medical reference."
+RELEVANCE_THRESHOLD = 0.35
+TOP_K = 4
 
+RAG_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            """You are Medibot, a retrieval-grounded healthcare assistant.
 
-# the chain is degraded
-qa_chain = RetrievalQA.from_chain_type(
-    llm=load_llm(huggingface_repo_id),
-    chain_type="stuff",
-    retriever=db.as_retriever(search_kwargs={"k": 3}),
-    return_source_documents=True,
-    chain_type_kwargs={"prompt":set_custom_prompt_template(custom_prompt_template)}
+            Use only the medical reference context below to answer the user's question.
+            If the context is missing, weak, or does not contain the answer, say exactly:
+            "I don't know based on the available medical reference."
+            
+            Do not invent facts. Do not use outside knowledge. Keep the answer concise.
+            
+            Medical reference context:
+            {context}""",
+        ),
+        ("human", "{input}"),
+    ]
 )
 
-#test the chain
-user_query = input("Ask your question: ")
-response = qa_chain.invoke({"query": user_query})
-print("Answer:", response["result"])
-print("Source documents:", response['source_documents'])
+
+def get_vector_store():
+    embedding_model = HuggingFaceEmbeddings(
+        model_name="sentence-transformers/all-MiniLM-L6-v2"
+    )
+    db = FAISS.load_local(
+        DB_FAISS_PATH,
+        embedding_model,
+        allow_dangerous_deserialization=True,
+    )
+    return db
 
 
+def get_llm():
+    groq_api_key = os.environ.get("GROQ_API_KEY")
+    return ChatGroq(
+        model=GROQ_MODEL_NAME,
+        temperature=0.1,
+        max_tokens=512,
+        api_key=SecretStr(groq_api_key),
+    )
+
+
+def retrieve_relevant_docs(vectorstore, query):
+    docs_and_scores = vectorstore.similarity_search_with_relevance_scores(
+        query,
+        k=TOP_K,
+        fetch_k=20,
+    )
+    filtered_docs = [
+        doc for doc, score in docs_and_scores if score >= RELEVANCE_THRESHOLD
+    ]
+    return filtered_docs
+
+
+def answer_question(user_query):
+    vectorstore = get_vector_store()
+    relevant_docs = retrieve_relevant_docs(vectorstore, user_query)
+    if not relevant_docs:
+        return NO_CONTEXT_RESPONSE, []
+
+    combine_docs_chain = create_stuff_documents_chain(get_llm(), RAG_PROMPT)
+    answer = combine_docs_chain.invoke(
+        {
+            "input": user_query,
+            "context": relevant_docs,
+        }
+    )
+    if not isinstance(answer, str):
+        answer = NO_CONTEXT_RESPONSE
+    return answer.strip(), relevant_docs
+
+
+if __name__ == "__main__":
+    user_query = input("Ask your question: ")
+    answer, docs = answer_question(user_query)
+    print("Answer:", answer)
+    print("Source documents:")
+    for doc in docs:
+        print(f"\n*** -{doc.metadata} -> {doc.page_content[:500]}....\n")
