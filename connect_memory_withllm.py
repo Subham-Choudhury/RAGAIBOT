@@ -4,7 +4,6 @@ from dotenv import find_dotenv, load_dotenv
 from langchain.chains.combine_documents import create_stuff_documents_chain
 from langchain_community.vectorstores import FAISS
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.utils.secret_handling import SecretStr
 from langchain_groq import ChatGroq
 from langchain_huggingface import HuggingFaceEmbeddings
 
@@ -54,7 +53,7 @@ def get_llm():
         model=GROQ_MODEL_NAME,
         temperature=0.1,
         max_tokens=512,
-        api_key=SecretStr(groq_api_key),
+        api_key=groq_api_key,
     )
 
 
